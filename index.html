@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Wigglegram — 互動物理搖擺模擬器</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0a0a0f;
+  overflow: hidden;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  touch-action: none;
+  user-select: none;
+}
+canvas {
+  display: block;
+  position: fixed;
+  top: 0; left: 0;
+}
+#ui {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  padding: 8px 14px;
+  background: rgba(15,15,25,0.85);
+  backdrop-filter: blur(12px);
+  border-radius: 14px;
+  border: 1px solid rgba(255,255,255,0.08);
+  max-width: calc(100vw - 24px);
+}
+#ui button, #ui select {
+  background: rgba(255,255,255,0.06);
+  color: #ccc;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+#ui button:hover, #ui select:hover {
+  background: rgba(255,255,255,0.12);
+  color: #fff;
+}
+#ui button.active {
+  background: rgba(120,80,255,0.3);
+  border-color: rgba(120,80,255,0.5);
+  color: #fff;
+}
+#hint {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: rgba(255,255,255,0.25);
+  font-size: 13px;
+  text-align: center;
+  pointer-events: none;
+  transition: opacity 1s;
+  z-index: 10;
+}
+#stats {
+  position: fixed;
+  bottom: 12px;
+  right: 12px;
+  color: rgba(255,255,255,0.15);
+  font-size: 11px;
+  font-family: monospace;
+  z-index: 10;
+  text-align: right;
+  pointer-events: none;
+}
+</style>
+</head>
+<body>
+<div id="ui">
+  <button class="mode-btn active" data-mode="jelly">🍮 Jelly</button>
+  <button class="mode-btn" data-mode="liquid">💧 Liquid</button>
+  <button class="mode-btn" data-mode="cosmic">🌌 Cosmic</button>
+  <button class="mode-btn" data-mode="elastic">🎯 Elastic</button>
+  <button id="gravity-btn" class="active">🌍 Gravity</button>
+  <button id="trail-btn" class="active">✨ Trails</button>
+  <button id="clear-btn">🗑️ Clear</button>
+</div>
+<div id="hint">點擊生成膠囊 · 拖曳拉伸 · 釋放觀察搖擺</div>
+<div id="stats"></div>
+
+<canvas id="c"></canvas>
+
+<script>
+// === CONFIG ===
+const CONFIG = {
+  modes: {
+    jelly:  { springK: 0.08, damping: 0.92, vertexCount: 12, radius: 60, color: [255,140,50] },
+    liquid: { springK: 0.03, damping: 0.85, vertexCount: 16, radius: 50, color: [50,180,255] },
+    cosmic: { springK: 0.02, damping: 0.95, vertexCount: 20, radius: 70, color: [180,50,255] },
+    elastic:{ springK: 0.12, damping: 0.88, vertexCount: 10, radius: 40, color: [255,50,100] },
+  },
+  particleCount: 3,
+  trailAlpha: 0.06,
+  maxBlobs: 15,
+  gravity: true,
+  gravityStrength: 0.15,
+  trails: true,
+  bgColor: [10, 10, 15],
+};
+
+// === SEEDED PRNG ===
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    var t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// === SETUP ===
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+let blobs = [];
+let particles = [];
+let dragBlob = null;
+let dragOffset = { x: 0, y: 0 };
+let isDragging = false;
+let mousePos = { x: 0, y: 0 };
+let currentMode = 'jelly';
+let blobCount = 0;
+let hintOpacity = 1;
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// === BLOB CLASS ===
+class Blob {
+  constructor(x, y, mode) {
+    const cfg = CONFIG.modes[mode || currentMode];
+    this.x = x;
+    this.y = y;
+    this.mode = mode || currentMode;
+    this.cfg = cfg;
+    this.rng = mulberry32((Math.random() * 0xFFFFFFFF) | 0);
+    this.baseRadius = cfg.radius * (0.7 + this.rng() * 0.6);
+    this.hue = (this.rng() * 60 + (mode === 'jelly' ? 20 : mode === 'liquid' ? 200 : mode === 'cosmic' ? 270 : 340));
+    this.vertices = [];
+    this.vx = 0;
+    this.vy = 0;
+    this.life = 1.0;
+    this.age = 0;
+    this.pulsePhase = this.rng() * Math.PI * 2;
+    this.pulseSpeed = 0.02 + this.rng() * 0.03;
+
+    // Initialize vertices in a circle
+    for (let i = 0; i < cfg.vertexCount; i++) {
+      const angle = (i / cfg.vertexCount) * Math.PI * 2;
+      this.vertices.push({
+        angle: angle,
+        baseR: this.baseRadius,
+        dx: 0, // displacement from base position
+        dy: 0,
+        vx: 0, // velocity of displacement
+        vy: 0,
+      });
+    }
+
+    // Spawn particles
+    for (let i = 0; i < CONFIG.particleCount; i++) {
+      particles.push(new Particle(x, y, this.hue));
+    }
+  }
+
+  update(dt) {
+    this.age += dt;
+    this.pulsePhase += this.pulseSpeed;
+
+    // Gravity
+    if (CONFIG.gravity) {
+      this.vy += CONFIG.gravityStrength * dt;
+    }
+
+    // Damping on movement
+    this.vx *= 0.98;
+    this.vy *= 0.98;
+
+    // Update center position
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+
+    // Keep in bounds with bounce
+    const margin = this.baseRadius;
+    if (this.x < margin) { this.x = margin; this.vx *= -0.5; }
+    if (this.x > W - margin) { this.x = W - margin; this.vx *= -0.5; }
+    if (this.y < margin) { this.y = margin; this.vy *= -0.5; }
+    if (this.y > H - margin) { this.y = H - margin; this.vy *= -0.5; }
+
+    // Update vertex displacements (spring physics)
+    const k = this.cfg.springK;
+    const damp = this.cfg.damping;
+
+    for (let i = 0; i < this.vertices.length; i++) {
+      const v = this.vertices[i];
+
+      // Spring force back to base position
+      v.vx -= k * v.dx * dt;
+      v.vy -= k * v.dy * dt;
+
+      // Damping
+      v.vx *= damp;
+      v.vy *= damp;
+
+      // Update position
+      v.dx += v.vx * dt;
+      v.dy += v.vy * dt;
+
+      // Ambient wobble (cosmic mode gets more noise)
+      const noise = this.mode === 'cosmic' ? 0.3 : this.mode === 'liquid' ? 0.15 : 0.05;
+      v.dx += Math.sin(this.age * 0.01 + i * 0.5) * noise * dt;
+      v.dy += Math.cos(this.age * 0.013 + i * 0.7) * noise * dt;
+    }
+  }
+
+  draw(ctx) {
+    const pulse = 1 + Math.sin(this.pulsePhase) * 0.03;
+    const r = this.baseRadius * pulse;
+
+    // Calculate actual vertex positions
+    const positions = [];
+    for (let i = 0; i < this.vertices.length; i++) {
+      const v = this.vertices[i];
+      const baseX = this.x + Math.cos(v.angle) * r;
+      const baseY = this.y + Math.sin(v.angle) * r;
+      const px = baseX + v.dx;
+      const py = baseY + v.dy;
+      positions.push({ x: px, y: py });
+    }
+
+    // Glow effect
+    const glowSize = r * 2;
+    const gradient = ctx.createRadialGradient(this.x, this.y, r * 0.3, this.x, this.y, glowSize);
+    const hue = this.hue;
+    gradient.addColorStop(0, `hsla(${hue}, 80%, 60%, 0.15)`);
+    gradient.addColorStop(1, `hsla(${hue}, 80%, 60%, 0)`);
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, glowSize, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Draw blob body with smooth curve through vertices
+    ctx.beginPath();
+    const pts = positions;
+    const n = pts.length;
+
+    // Use cardinal spline for smooth blob shape
+    const tension = 0.3;
+    for (let i = 0; i < n; i++) {
+      const curr = pts[i];
+      const next = pts[(i + 1) % n];
+      const prev = pts[(i - 1 + n) % n];
+      const nextNext = pts[(i + 2) % n];
+
+      const cp1x = curr.x + (next.x - prev.x) * tension / 6;
+      const cp1y = curr.y + (next.y - prev.y) * tension / 6;
+      const cp2x = next.x - (nextNext.x - curr.x) * tension / 6;
+      const cp2y = next.y - (nextNext.y - curr.y) * tension / 6;
+
+      if (i === 0) {
+        ctx.moveTo(curr.x, curr.y);
+      }
+      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, next.x, next.y);
+    }
+    ctx.closePath();
+
+    // Fill with gradient
+    const bodyGrad = ctx.createRadialGradient(
+      this.x - r * 0.3, this.y - r * 0.3, 0,
+      this.x, this.y, r * 1.5
+    );
+    bodyGrad.addColorStop(0, `hsla(${hue}, 70%, 70%, 0.7)`);
+    bodyGrad.addColorStop(0.5, `hsla(${hue}, 60%, 50%, 0.4)`);
+    bodyGrad.addColorStop(1, `hsla(${hue}, 50%, 30%, 0.1)`);
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+
+    // Outline
+    ctx.strokeStyle = `hsla(${hue}, 80%, 65%, 0.4)`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Inner highlight
+    ctx.beginPath();
+    ctx.arc(this.x - r * 0.2, this.y - r * 0.2, r * 0.15, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${hue}, 50%, 90%, 0.15)`;
+    ctx.fill();
+
+    // Draw particles around blob
+    // (particles are drawn separately)
+  }
+}
+
+// === PARTICLE CLASS ===
+class Particle {
+  constructor(x, y, hue) {
+    this.x = x;
+    this.y = y;
+    this.vx = (Math.random() - 0.5) * 2;
+    this.vy = (Math.random() - 0.5) * 2;
+    this.life = 1;
+    this.decay = 0.003 + Math.random() * 0.005;
+    this.size = 1 + Math.random() * 2;
+    this.hue = hue + (Math.random() - 0.5) * 30;
+  }
+
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+    this.vx *= 0.99;
+    this.vy *= 0.99;
+    this.life -= this.decay;
+  }
+
+  draw(ctx) {
+    if (this.life <= 0) return;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size * this.life, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${this.hue}, 70%, 70%, ${this.life * 0.5})`;
+    ctx.fill();
+  }
+}
+
+// === DRAG STRETCH ===
+function handlePointerDown(x, y) {
+  // Check if clicking on existing blob
+  let clicked = null;
+  for (let i = blobs.length - 1; i >= 0; i--) {
+    const b = blobs[i];
+    const dx = x - b.x;
+    const dy = y - b.y;
+    if (dx * dx + dy * dy < b.baseRadius * b.baseRadius) {
+      clicked = b;
+      break;
+    }
+  }
+
+  if (clicked) {
+    // Dragging existing blob - apply impulse
+    dragBlob = clicked;
+    isDragging = true;
+    dragOffset.x = clicked.x - x;
+    dragOffset.y = clicked.y - y;
+    hintOpacity = 0;
+  } else {
+    // Spawn new blob
+    if (blobs.length < CONFIG.maxBlobs) {
+      spawnBlob(x, y);
+      dragBlob = blobs[blobs.length - 1];
+      isDragging = true;
+      hintOpacity = 0;
+    }
+  }
+}
+
+function handlePointerMove(x, y) {
+  mousePos.x = x;
+  mousePos.y = y;
+  if (isDragging && dragBlob) {
+    const targetX = x + dragOffset.x;
+    const targetY = y + dragOffset.y;
+    // Apply velocity to blob based on drag movement
+    dragBlob.vx += (targetX - dragBlob.x) * 0.02;
+    dragBlob.vy += (targetY - dragBlob.y) * 0.02;
+
+    // Stretch vertices away from drag direction
+    const dx = x - dragBlob.x;
+    const dy = y - dragBlob.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const stretchForce = Math.min(dist * 0.02, 15);
+
+    if (dist > 10) {
+      const angle = Math.atan2(dy, dx);
+      for (let i = 0; i < dragBlob.vertices.length; i++) {
+        const v = dragBlob.vertices[i];
+        const vAngle = v.angle;
+        // Vertices on the drag side stretch outward
+        const relAngle = ((vAngle - angle) + Math.PI * 3) % (Math.PI * 2) - Math.PI;
+        if (Math.abs(relAngle) < Math.PI * 0.6) {
+          const force = stretchForce * Math.cos(relAngle);
+          v.vx += Math.cos(vAngle) * force * 0.1;
+          v.vy += Math.sin(vAngle) * force * 0.1;
+        }
+      }
+    }
+  }
+}
+
+function handlePointerUp() {
+  if (isDragging && dragBlob) {
+    // Add a final impulse based on drag velocity
+    dragBlob.vx += mousePos.x * 0.1;
+    // Vertices get a random perturbation for more interesting wobble
+    for (let i = 0; i < dragBlob.vertices.length; i++) {
+      const v = dragBlob.vertices[i];
+      v.vx += (Math.random() - 0.5) * 5;
+      v.vy += (Math.random() - 0.5) * 5;
+    }
+    dragBlob = null;
+  }
+  isDragging = false;
+}
+
+function spawnBlob(x, y) {
+  blobs.push(new Blob(x, y));
+  blobCount++;
+}
+
+// === INPUT HANDLERS ===
+canvas.addEventListener('mousedown', e => handlePointerDown(e.clientX, e.clientY));
+canvas.addEventListener('mousemove', e => handlePointerMove(e.clientX, e.clientY));
+canvas.addEventListener('mouseup', () => handlePointerUp());
+canvas.addEventListener('mouseleave', () => { if (isDragging) handlePointerUp(); });
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  handlePointerDown(t.clientX, t.clientY);
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  handlePointerMove(t.clientX, t.clientY);
+}, { passive: false });
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  handlePointerUp();
+}, { passive: false });
+
+// === UI CONTROLS ===
+document.querySelectorAll('.mode-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentMode = btn.dataset.mode;
+  });
+});
+
+document.getElementById('gravity-btn').addEventListener('click', function() {
+  CONFIG.gravity = !CONFIG.gravity;
+  this.classList.toggle('active');
+});
+
+document.getElementById('trail-btn').addEventListener('click', function() {
+  CONFIG.trails = !CONFIG.trails;
+  this.classList.toggle('active');
+});
+
+document.getElementById('clear-btn').addEventListener('click', () => {
+  blobs = [];
+  particles = [];
+  blobCount = 0;
+});
+
+// === RENDER LOOP ===
+let lastTime = performance.now();
+let fps = 0;
+let frameCount = 0;
+let fpsTime = 0;
+let statsEl = document.getElementById('stats');
+
+function render() {
+  const now = performance.now();
+  const rawDt = (now - lastTime);
+  lastTime = now;
+  const dt = Math.min(rawDt / 16.67, 3); // Normalize to ~60fps, cap
+
+  // FPS counter
+  frameCount++;
+  fpsTime += rawDt;
+  if (fpsTime >= 1000) {
+    fps = Math.round(frameCount * 1000 / fpsTime);
+    frameCount = 0;
+    fpsTime = 0;
+  }
+
+  // Trail fade
+  if (CONFIG.trails) {
+    ctx.fillStyle = `rgba(${CONFIG.bgColor[0]},${CONFIG.bgColor[1]},${CONFIG.bgColor[2]},${CONFIG.trailAlpha})`;
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    ctx.fillStyle = `rgb(${CONFIG.bgColor[0]},${CONFIG.bgColor[1]},${CONFIG.bgColor[2]})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // Update physics
+  for (const blob of blobs) {
+    blob.update(dt);
+  }
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].update();
+    if (particles[i].life <= 0) {
+      particles.splice(i, 1);
+    }
+  }
+
+  // Draw blobs (sorted by life for depth)
+  for (const blob of blobs) {
+    blob.draw(ctx);
+  }
+
+  // Draw particles
+  for (const p of particles) {
+    p.draw(ctx);
+  }
+
+  // Draw drag line
+  if (isDragging && dragBlob) {
+    ctx.beginPath();
+    ctx.moveTo(dragBlob.x, dragBlob.y);
+    ctx.lineTo(mousePos.x, mousePos.y);
+    ctx.strokeStyle = `hsla(${dragBlob.hue}, 80%, 60%, 0.3)`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Draw handle indicator
+    ctx.beginPath();
+    ctx.arc(dragBlob.x, dragBlob.y, dragBlob.baseRadius * 0.3, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${dragBlob.hue}, 80%, 70%, 0.15)`;
+    ctx.fill();
+  }
+
+  // Hint fade
+  const hintEl = document.getElementById('hint');
+  if (hintOpacity > 0.01) {
+    hintOpacity -= 0.002;
+    hintEl.style.opacity = hintOpacity;
+  }
+
+  // Stats
+  statsEl.textContent = `${fps} FPS | ${blobs.length} blobs | ${particles.length} particles`;
+
+  // Cleanup old blobs
+  while (blobs.length > CONFIG.maxBlobs) {
+    blobs.shift();
+  }
+
+  requestAnimationFrame(render);
+}
+
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
